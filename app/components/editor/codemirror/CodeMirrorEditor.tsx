@@ -527,15 +527,14 @@ function getReadOnlyTooltip(state: EditorState) {
 
   // Get the current document from the module-level reference
   const currentDoc = currentDocRef;
-  let tooltipMessage = 'Cannot edit file while AI response is being generated';
+  let tooltipMessage = '代码由 AI Agent 生成，当前为只读浏览模式';
 
-  // If we have a current document, check if it's locked
   if (currentDoc?.filePath) {
     const currentChatId = getCurrentChatId();
     const { locked } = isFileLocked(currentDoc.filePath, currentChatId);
 
     if (locked) {
-      tooltipMessage = 'This file is locked and cannot be edited';
+      tooltipMessage = '此文件已锁定，无法编辑';
     }
   }
 

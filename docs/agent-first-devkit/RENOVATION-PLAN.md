@@ -4,7 +4,7 @@
 > **基线项目**：bolt.diy (开源 AI 驱动全栈开发工具)  
 > **目标**：基于 bolt.diy 快速改造，构建面向鸿蒙应用生成的 AI Agent 交互平台  
 > **文档性质**：活文档，随项目推进持续更新  
-> **最后更新**：2025-04-02
+> **最后更新**：2026-04-03
 
 ---
 
@@ -408,16 +408,16 @@ async def generate(request: dict):
 
 ### 4.2 需要改造的模块
 
-| 模块 | 关键文件 | 改造内容 |
-|------|---------|---------|
-| **API 路由** | `app/routes/api.chat.ts` | 重写为后端 Agent 代理/翻译器（从 ~460 行精简到 ~100-150 行） |
-| **Chat 客户端** | `Chat.client.tsx` | 去掉 `[Model:][Provider:]` 前缀、去掉模型选择相关逻辑、简化 `sendMessage` |
-| **FilesStore** | `app/lib/stores/files.ts` | 移除 WebContainer 依赖，改为纯内存 FileMap 操作 |
-| **WorkbenchStore** | `app/lib/stores/workbench.ts` | 移除 WebContainer 和 ActionRunner 的执行逻辑，保留文件管理 |
-| **ActionRunner** | `app/lib/runtime/action-runner.ts` | 简化为纯文件写入（不再执行 shell 命令） |
-| **TerminalStore** | `app/lib/stores/terminal.ts` | 改为接收后端推送的日志数据，不再连接 WebContainer shell |
-| **Preview 组件** | `app/components/workbench/Preview.tsx` | 暂时显示占位或禁用，后续迭代 |
-| **设置面板** | `app/components/@settings/` | 大幅精简，仅保留基础设置 |
+| 模块 | 关键文件 | 改造内容 | 状态 |
+|------|---------|---------|------|
+| **API 路由** | `app/routes/api.chat.ts` | 重写为 Mock SSE 流（含 AI SDK 结束信号），后续对接真实后端 | ✅ Mock 完成 |
+| **Chat 客户端** | `Chat.client.tsx` | 去掉 `[Model:][Provider:]` 前缀、去掉模型选择相关逻辑、简化 `sendMessage` | ✅ 完成 |
+| **FilesStore** | `app/lib/stores/files.ts` | 移除 WebContainer 依赖，改为纯内存 FileMap 操作 | ✅ 完成 |
+| **WorkbenchStore** | `app/lib/stores/workbench.ts` | `_runAction` 使用 WORK_DIR 直接拼路径，不再 await webcontainer | ✅ 完成 |
+| **ActionRunner** | `app/lib/runtime/action-runner.ts` | 文件/构建操作改为 no-op，shell 验证简化 | ✅ 完成 |
+| **TerminalStore** | `app/lib/stores/terminal.ts` | 改为接收后端推送的日志数据，不再连接 WebContainer shell | 待实施 |
+| **Preview 组件** | `app/components/workbench/Preview.tsx` | 显示 HarmonyOS 占位 UI，后续接入模拟器 | ✅ 占位完成 |
+| **设置面板** | `app/components/@settings/` | 大幅精简，仅保留基础设置 | ✅ 完成 |
 
 ### 4.3 需要删除的模块
 
@@ -491,20 +491,23 @@ Web App 接收文件 → Remix 服务端 fs.writeFile 写磁盘 → 触发 hvigo
 
 ### Phase 1 — 框架搭建与核心对接（第 1 周）
 
-| 天数 | 任务 | 产出 |
-|------|------|------|
-| Day 1-2 | 项目瘦身：删除不需要的模块（LLM Provider、WebContainer、部署、Supabase/MCP） | 精简后的代码库 |
-| Day 3-4 | 重写 `api.chat.ts` 适配层：实现后端 Agent SSE 事件 → AI SDK Data Stream 翻译 | 可接收后端流的代理路由 |
-| Day 5 | 简化 `Chat.client.tsx`：去掉模型选择、消息前缀；简化 `sendMessage` | 纯净的用户输入 → 发送链路 |
+| 天数 | 任务 | 产出 | 状态 |
+|------|------|------|------|
+| Day 1 | 项目瘦身：删除不需要的模块（LLM Provider、部署、Supabase/MCP 等约 90 个文件） | 精简后的代码库 | ✅ 完成 (04-02) |
+| Day 1 | 重写 `api.chat.ts` 为 Mock SSE 流（含鸿蒙文件 artifact） | Mock 对话端点 | ✅ 完成 (04-02) |
+| Day 1 | 简化 `Chat.client.tsx`：去掉模型选择、消息前缀 | 纯净的用户输入链路 | ✅ 完成 (04-02) |
+| Day 2 | `FilesStore` 去 WebContainer 化：纯内存 FileMap | 文件树正常展示后端返回的文件 | ✅ 完成 (04-03) |
+| Day 2 | `WorkbenchStore._runAction` / `ActionRunner` 脱钩 WebContainer | 工作台正常运行 | ✅ 完成 (04-03) |
+| Day 2 | Mock API 补充 AI SDK 流结束信号（`e:` / `d:` 事件） | `useChat` 正确完成 | ✅ 完成 (04-03) |
+| Day 2 | Preview 面板替换为 HarmonyOS 占位符 | 品牌化占位 UI | ✅ 完成 (04-03) |
+| Day 3-5 | 端到端验证、UI 微调、准备对接真实后端 | 可交互的完整 Mock 流程 | 进行中 |
 
 ### Phase 2 — 文件系统与 UI 适配（第 2 周）
 
 | 天数 | 任务 | 产出 |
 |------|------|------|
-| Day 6-7 | `FilesStore` 去 WebContainer 化：改为纯内存 FileMap | 文件树正常展示后端返回的文件 |
-| Day 8 | `WorkbenchStore` / `ActionRunner` 简化 | 工作台正常工作 |
-| Day 9 | 终端组件改为日志展示 | 后端日志正常显示 |
-| Day 10 | UI 品牌化：更换 Logo、调整配色（鸿蒙风格）、欢迎页改造 | 有辨识度的 UI |
+| Day 6-7 | 终端组件改为日志展示 | 后端日志正常显示 |
+| Day 8 | UI 品牌化：更换 Logo、调整配色（鸿蒙风格）、欢迎页改造 | 有辨识度的 UI |
 
 ### Phase 3 — 打磨与 Demo 准备（第 3 周）
 
@@ -553,9 +556,35 @@ Web App 接收文件 → Remix 服务端 fs.writeFile 写磁盘 → 触发 hvigo
    - 其余删除的都是不再需要的服务端模块
 
 **后续行动**：
-- [ ] 将 SSE 协议规范同步给后端团队
-- [ ] 开始 Phase 1 项目瘦身
-- [ ] 搭建 Mock SSE Server 支持独立开发
+- [x] 将 SSE 协议规范同步给后端团队
+- [x] 开始 Phase 1 项目瘦身
+- [x] 搭建 Mock SSE Server 支持独立开发
+
+### 2026-04-02 — Day 1 项目瘦身
+
+完成 6 层渐进式瘦身，删除约 90 个文件（~15,000 行），包括 LLM Provider 体系、部署功能、Supabase/MCP/GitHub/GitLab 集成。使用桩替换策略保证编译始终通过。详见 WEEK1-REPORT.md §1。
+
+### 2026-04-03 — Day 2 WebContainer 脱钩
+
+**决策**：完全移除 WebContainer 运行时依赖，FilesStore 改为纯内存文件系统。
+
+**技术要点**：
+- WebContainer 的 `webcontainer` 导出（never-resolving Promise）是 spinner 永转和文件树为空的根因
+- FilesStore 所有方法改为直接操作 nanostores Map，不再依赖 `webcontainer.fs`
+- WorkbenchStore._runAction 使用常量 `WORK_DIR` 拼接路径
+- ActionRunner 文件/构建操作改为 no-op（日志级跳过）
+- Mock API 补充 AI SDK v4 协议要求的 `e:` 和 `d:` 终止事件
+- Preview 面板改为 HarmonyOS 品牌化占位符
+
+详见 WEEK1-REPORT.md §2。
+
+### 2026-04-03 — Day 2 文件树修复 & 编辑器只读
+
+**Bug 修复**：`_runAction` 中首次处理文件时，由于 ActionRunner 已改为 no-op 且 editorStore 中无文档条目，导致文件内容从未写入 filesStore → 文件树始终为空。修复方案：在 `!doc` 分支中主动调用 `filesStore.createFile` + 手动注册 editorStore 文档。
+
+**决策：编辑器只读**：Demo 阶段没有真实编译运行环境（无 WebContainer、无 HarmonyOS 工具链），用户修改代码无法生效。将 CodeMirror 编辑器设为只读模式，避免演示时的困惑。后续对接真实后端后可按需开放编辑。
+
+详见 WEEK1-REPORT.md §3。
 
 ---
 

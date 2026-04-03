@@ -1,13 +1,8 @@
-import type { PathWatcherEvent, WebContainer } from '@webcontainer/api';
-import { getEncoding } from 'istextorbinary';
 import { map, type MapStore } from 'nanostores';
-import { Buffer } from 'node:buffer';
-import { path } from '~/utils/path';
-import { bufferWatchEvents } from '~/utils/buffer';
-import { WORK_DIR } from '~/utils/constants';
+import { path as nodePath } from '~/utils/path';
 import { computeFileModifications } from '~/utils/diff';
 import { createScopedLogger } from '~/utils/logger';
-import { unreachable } from '~/utils/unreachable';
+
 import {
   addLockedFile,
   removeLockedFile,
@@ -23,8 +18,6 @@ import {
 import { getCurrentChatId } from '~/utils/fileLocks';
 
 const logger = createScopedLogger('FilesStore');
-
-const utf8TextDecoder = new TextDecoder('utf8', { fatal: true });
 
 export interface File {
   type: 'file';
@@ -45,8 +38,6 @@ type Dirent = File | Folder;
 export type FileMap = Record<string, Dirent | undefined>;
 
 export class FilesStore {
-  #webcontainer: Promise<WebContainer>;
-
   /**
    * Tracks the number of files without folders.
    */
@@ -73,9 +64,7 @@ export class FilesStore {
     return this.#size;
   }
 
-  constructor(webcontainerPromise: Promise<WebContainer>) {
-    this.#webcontainer = webcontainerPromise;
-
+  constructor(_webcontainerPromise?: any) {
     // Load deleted paths from localStorage if available
     try {
       if (typeof localStorage !== 'undefined') {
@@ -548,32 +537,16 @@ export class FilesStore {
   }
 
   async saveFile(filePath: string, content: string) {
-    const webcontainer = await this.#webcontainer;
-
     try {
-      const relativePath = path.relative(webcontainer.workdir, filePath);
-
-      if (!relativePath) {
-        throw new Error(`EINVAL: invalid file path, write '${relativePath}'`);
-      }
-
       const oldContent = this.getFile(filePath)?.content;
 
-      if (!oldContent && oldContent !== '') {
-        unreachable('Expected content to be defined');
-      }
-
-      await webcontainer.fs.writeFile(relativePath, content);
-
-      if (!this.#modifiedFiles.has(filePath)) {
+      if (!this.#modifiedFiles.has(filePath) && oldContent !== undefined) {
         this.#modifiedFiles.set(filePath, oldContent);
       }
 
-      // Get the current lock state before updating
       const currentFile = this.files.get()[filePath];
       const isLocked = currentFile?.type === 'file' ? currentFile.isLocked : false;
 
-      // we immediately update the file and don't rely on the `change` event coming from the watcher
       this.files.setKey(filePath, {
         type: 'file',
         content,
@@ -584,55 +557,28 @@ export class FilesStore {
       logger.info('File updated');
     } catch (error) {
       logger.error('Failed to update file content\n\n', error);
-
       throw error;
     }
   }
 
-  async #init() {
-    const webcontainer = await this.#webcontainer;
-
-    // Clean up any files that were previously deleted
+  #init() {
     this.#cleanupDeletedFiles();
 
-    // Set up file watcher
-    webcontainer.internal.watchPaths(
-      {
-        include: [`${WORK_DIR}/**`],
-        exclude: ['**/node_modules', '.git', '**/package-lock.json'],
-        includeContent: true,
-      },
-      bufferWatchEvents(100, this.#processEventBuffer.bind(this)),
-    );
-
-    // Get the current chat ID
     const currentChatId = getCurrentChatId();
 
-    // Migrate any legacy locks to the current chat
     migrateLegacyLocks(currentChatId);
-
-    // Load locked files immediately for the current chat
     this.#loadLockedFiles(currentChatId);
 
-    /**
-     * Also set up a timer to load locked files again after a delay.
-     * This ensures that locks are applied even if files are loaded asynchronously.
-     */
     setTimeout(() => {
       this.#loadLockedFiles(currentChatId);
     }, 2000);
 
-    /**
-     * Set up a less frequent periodic check to ensure locks remain applied.
-     * This is now less critical since we have the storage event listener.
-     */
     setInterval(() => {
-      // Clear the cache to force a fresh read from localStorage
       clearCache();
 
       const latestChatId = getCurrentChatId();
       this.#loadLockedFiles(latestChatId);
-    }, 30000); // Reduced from 10s to 30s
+    }, 30000);
   }
 
   /**
@@ -693,123 +639,43 @@ export class FilesStore {
     }
   }
 
-  #processEventBuffer(events: Array<[events: PathWatcherEvent[]]>) {
-    const watchEvents = events.flat(2);
+  /**
+   * Recursively ensure all ancestor folder entries exist in the files map.
+   */
+  #ensureFolderEntries(folderPath: string) {
+    const currentFiles = this.files.get();
 
-    for (const { type, path, buffer } of watchEvents) {
-      // remove any trailing slashes
-      const sanitizedPath = path.replace(/\/+$/g, '');
+    let dir = folderPath;
 
-      switch (type) {
-        case 'add_dir': {
-          // we intentionally add a trailing slash so we can distinguish files from folders in the file tree
-          this.files.setKey(sanitizedPath, { type: 'folder' });
-          break;
-        }
-        case 'remove_dir': {
-          this.files.setKey(sanitizedPath, undefined);
-
-          for (const [direntPath] of Object.entries(this.files)) {
-            if (direntPath.startsWith(sanitizedPath)) {
-              this.files.setKey(direntPath, undefined);
-            }
-          }
-
-          break;
-        }
-        case 'add_file':
-        case 'change': {
-          if (type === 'add_file') {
-            this.#size++;
-          }
-
-          let content = '';
-
-          /**
-           * @note This check is purely for the editor. The way we detect this is not
-           * bullet-proof and it's a best guess so there might be false-positives.
-           * The reason we do this is because we don't want to display binary files
-           * in the editor nor allow to edit them.
-           */
-          const isBinary = isBinaryFile(buffer);
-
-          if (!isBinary) {
-            content = this.#decodeFileContent(buffer);
-          }
-
-          this.files.setKey(sanitizedPath, { type: 'file', content, isBinary });
-
-          break;
-        }
-        case 'remove_file': {
-          this.#size--;
-          this.files.setKey(sanitizedPath, undefined);
-          break;
-        }
-        case 'update_directory': {
-          // we don't care about these events
-          break;
-        }
+    while (dir && dir !== '/' && dir !== '.') {
+      if (!currentFiles[dir]) {
+        this.files.setKey(dir, { type: 'folder' });
       }
-    }
-  }
 
-  #decodeFileContent(buffer?: Uint8Array) {
-    if (!buffer || buffer.byteLength === 0) {
-      return '';
-    }
-
-    try {
-      return utf8TextDecoder.decode(buffer);
-    } catch (error) {
-      console.log(error);
-      return '';
+      dir = nodePath.dirname(dir);
     }
   }
 
   async createFile(filePath: string, content: string | Uint8Array = '') {
-    const webcontainer = await this.#webcontainer;
-
     try {
-      const relativePath = path.relative(webcontainer.workdir, filePath);
+      const dirPath = nodePath.dirname(filePath);
 
-      if (!relativePath) {
-        throw new Error(`EINVAL: invalid file path, create '${relativePath}'`);
-      }
-
-      const dirPath = path.dirname(relativePath);
-
-      if (dirPath !== '.') {
-        await webcontainer.fs.mkdir(dirPath, { recursive: true });
+      if (dirPath !== '.' && dirPath !== filePath) {
+        this.#ensureFolderEntries(dirPath);
       }
 
       const isBinary = content instanceof Uint8Array;
+      const textContent = isBinary ? '' : (content as string);
 
-      if (isBinary) {
-        await webcontainer.fs.writeFile(relativePath, Buffer.from(content));
+      this.files.setKey(filePath, {
+        type: 'file',
+        content: textContent,
+        isBinary,
+        isLocked: false,
+      });
 
-        const base64Content = Buffer.from(content).toString('base64');
-        this.files.setKey(filePath, {
-          type: 'file',
-          content: base64Content,
-          isBinary: true,
-          isLocked: false,
-        });
-
-        this.#modifiedFiles.set(filePath, base64Content);
-      } else {
-        const contentToWrite = (content as string).length === 0 ? ' ' : content;
-        await webcontainer.fs.writeFile(relativePath, contentToWrite);
-
-        this.files.setKey(filePath, {
-          type: 'file',
-          content: content as string,
-          isBinary: false,
-          isLocked: false,
-        });
-
-        this.#modifiedFiles.set(filePath, content as string);
-      }
+      this.#size++;
+      this.#modifiedFiles.set(filePath, textContent);
 
       logger.info(`File created: ${filePath}`);
 
@@ -821,18 +687,8 @@ export class FilesStore {
   }
 
   async createFolder(folderPath: string) {
-    const webcontainer = await this.#webcontainer;
-
     try {
-      const relativePath = path.relative(webcontainer.workdir, folderPath);
-
-      if (!relativePath) {
-        throw new Error(`EINVAL: invalid folder path, create '${relativePath}'`);
-      }
-
-      await webcontainer.fs.mkdir(relativePath, { recursive: true });
-
-      this.files.setKey(folderPath, { type: 'folder' });
+      this.#ensureFolderEntries(folderPath);
 
       logger.info(`Folder created: ${folderPath}`);
 
@@ -844,19 +700,8 @@ export class FilesStore {
   }
 
   async deleteFile(filePath: string) {
-    const webcontainer = await this.#webcontainer;
-
     try {
-      const relativePath = path.relative(webcontainer.workdir, filePath);
-
-      if (!relativePath) {
-        throw new Error(`EINVAL: invalid file path, delete '${relativePath}'`);
-      }
-
-      await webcontainer.fs.rm(relativePath);
-
       this.#deletedPaths.add(filePath);
-
       this.files.setKey(filePath, undefined);
       this.#size--;
 
@@ -876,35 +721,23 @@ export class FilesStore {
   }
 
   async deleteFolder(folderPath: string) {
-    const webcontainer = await this.#webcontainer;
-
     try {
-      const relativePath = path.relative(webcontainer.workdir, folderPath);
-
-      if (!relativePath) {
-        throw new Error(`EINVAL: invalid folder path, delete '${relativePath}'`);
-      }
-
-      await webcontainer.fs.rm(relativePath, { recursive: true });
-
       this.#deletedPaths.add(folderPath);
-
       this.files.setKey(folderPath, undefined);
 
       const allFiles = this.files.get();
 
-      for (const [path, dirent] of Object.entries(allFiles)) {
-        if (path.startsWith(folderPath + '/')) {
-          this.files.setKey(path, undefined);
-
-          this.#deletedPaths.add(path);
+      for (const [p, dirent] of Object.entries(allFiles)) {
+        if (p.startsWith(folderPath + '/')) {
+          this.files.setKey(p, undefined);
+          this.#deletedPaths.add(p);
 
           if (dirent?.type === 'file') {
             this.#size--;
           }
 
-          if (dirent?.type === 'file' && this.#modifiedFiles.has(path)) {
-            this.#modifiedFiles.delete(path);
+          if (dirent?.type === 'file' && this.#modifiedFiles.has(p)) {
+            this.#modifiedFiles.delete(p);
           }
         }
       }
@@ -930,22 +763,4 @@ export class FilesStore {
       logger.error('Failed to persist deleted paths to localStorage', error);
     }
   }
-}
-
-function isBinaryFile(buffer: Uint8Array | undefined) {
-  if (buffer === undefined) {
-    return false;
-  }
-
-  return getEncoding(convertToBuffer(buffer), { chunkLength: 100 }) === 'binary';
-}
-
-/**
- * Converts a `Uint8Array` into a Node.js `Buffer` by copying the prototype.
- * The goal is to  avoid expensive copies. It does create a new typed array
- * but that's generally cheap as long as it uses the same underlying
- * array buffer.
- */
-function convertToBuffer(view: Uint8Array): Buffer {
-  return Buffer.from(view.buffer, view.byteOffset, view.byteLength);
 }

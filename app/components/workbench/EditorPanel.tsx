@@ -50,7 +50,7 @@ export const EditorPanel = memo(
     unsavedFiles,
     editorDocument,
     selectedFile,
-    isStreaming,
+    isStreaming: _isStreaming,
     fileHistory,
     onFileSelect,
     onEditorChange,
@@ -166,7 +166,7 @@ export const EditorPanel = memo(
               <div className="h-full flex-1 overflow-hidden modern-scrollbar">
                 <CodeMirrorEditor
                   theme={theme}
-                  editable={!isStreaming && editorDocument !== undefined}
+                  editable={false}
                   settings={editorSettings}
                   doc={editorDocument}
                   autoFocusOnDocumentChange={!isMobile()}

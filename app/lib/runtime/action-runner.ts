@@ -313,29 +313,7 @@ export class ActionRunner {
       unreachable('Expected file action');
     }
 
-    const webcontainer = await this.#webcontainer;
-    const relativePath = nodePath.relative(webcontainer.workdir, action.filePath);
-
-    let folder = nodePath.dirname(relativePath);
-
-    // remove trailing slashes
-    folder = folder.replace(/\/+$/g, '');
-
-    if (folder !== '.') {
-      try {
-        await webcontainer.fs.mkdir(folder, { recursive: true });
-        logger.debug('Created folder', folder);
-      } catch (error) {
-        logger.error('Failed to create folder\n\n', error);
-      }
-    }
-
-    try {
-      await webcontainer.fs.writeFile(relativePath, action.content);
-      logger.debug(`File written ${relativePath}`);
-    } catch (error) {
-      logger.error('Failed to write file\n\n', error);
-    }
+    logger.debug(`[no-op] File action skipped (handled by FilesStore): ${action.filePath}`);
   }
 
   #updateAction(id: string, newState: ActionStateUpdate) {
@@ -344,17 +322,8 @@ export class ActionRunner {
     this.actions.setKey(id, { ...actions[id], ...newState });
   }
 
-  async getFileHistory(filePath: string): Promise<FileHistory | null> {
-    try {
-      const webcontainer = await this.#webcontainer;
-      const historyPath = this.#getHistoryPath(filePath);
-      const content = await webcontainer.fs.readFile(historyPath, 'utf-8');
-
-      return JSON.parse(content);
-    } catch (error) {
-      logger.error('Failed to get file history:', error);
-      return null;
-    }
+  async getFileHistory(_filePath: string): Promise<FileHistory | null> {
+    return null;
   }
 
   async saveFileHistory(filePath: string, history: FileHistory) {
@@ -378,103 +347,9 @@ export class ActionRunner {
       unreachable('Expected build action');
     }
 
-    // Trigger build started alert
-    this.onDeployAlert?.({
-      type: 'info',
-      title: 'Building Application',
-      description: 'Building your application...',
-      stage: 'building',
-      buildStatus: 'running',
-      deployStatus: 'pending',
-      source: 'netlify',
-    });
+    logger.debug('[no-op] Build action skipped — WebContainer removed');
 
-    const webcontainer = await this.#webcontainer;
-
-    // Create a new terminal specifically for the build
-    const buildProcess = await webcontainer.spawn('npm', ['run', 'build']);
-
-    let output = '';
-    const outputPromise = buildProcess.output.pipeTo(
-      new WritableStream({
-        write(data) {
-          output += data;
-        },
-      }),
-    );
-
-    const exitCode = await buildProcess.exit;
-    await outputPromise.catch(() => {
-      // Ignore output piping errors; we still have whatever was captured
-    });
-
-    let buildDir = '';
-
-    if (exitCode !== 0) {
-      const buildResult = {
-        path: buildDir,
-        exitCode,
-        output,
-      };
-
-      this.buildOutput = buildResult;
-
-      // Trigger build failed alert
-      this.onDeployAlert?.({
-        type: 'error',
-        title: 'Build Failed',
-        description: 'Your application build failed',
-        content: output || 'No build output available',
-        stage: 'building',
-        buildStatus: 'failed',
-        deployStatus: 'pending',
-        source: 'netlify',
-      });
-
-      throw new ActionCommandError('Build Failed', output || 'No Output Available');
-    }
-
-    // Trigger build success alert
-    this.onDeployAlert?.({
-      type: 'success',
-      title: 'Build Completed',
-      description: 'Your application was built successfully',
-      stage: 'deploying',
-      buildStatus: 'complete',
-      deployStatus: 'running',
-      source: 'netlify',
-    });
-
-    // Check for common build directories
-    const commonBuildDirs = ['dist', 'build', 'out', 'output', '.next', 'public'];
-
-    // Try to find the first existing build directory
-    for (const dir of commonBuildDirs) {
-      const dirPath = nodePath.join(webcontainer.workdir, dir);
-
-      try {
-        await webcontainer.fs.readdir(dirPath);
-        buildDir = dirPath;
-        break;
-      } catch {
-        continue;
-      }
-    }
-
-    // If no build directory was found, use the default (dist)
-    if (!buildDir) {
-      buildDir = nodePath.join(webcontainer.workdir, 'dist');
-    }
-
-    const buildResult = {
-      path: buildDir,
-      exitCode,
-      output,
-    };
-
-    this.buildOutput = buildResult;
-
-    return buildResult;
+    return { path: '', exitCode: 0, output: 'Build skipped (no WebContainer)' };
   }
   async handleSupabaseAction(action: SupabaseAction) {
     const { operation, content, filePath } = action;
@@ -574,98 +449,11 @@ export class ActionRunner {
     });
   }
 
-  async #validateShellCommand(command: string): Promise<{
+  async #validateShellCommand(_command: string): Promise<{
     shouldModify: boolean;
     modifiedCommand?: string;
     warning?: string;
   }> {
-    const trimmedCommand = command.trim();
-
-    // Handle rm commands that might fail due to missing files
-    if (trimmedCommand.startsWith('rm ') && !trimmedCommand.includes(' -f')) {
-      const rmMatch = trimmedCommand.match(/^rm\s+(.+)$/);
-
-      if (rmMatch) {
-        const filePaths = rmMatch[1].split(/\s+/);
-
-        // Check if any of the files exist using WebContainer
-        try {
-          const webcontainer = await this.#webcontainer;
-          const existingFiles = [];
-
-          for (const filePath of filePaths) {
-            if (filePath.startsWith('-')) {
-              continue;
-            } // Skip flags
-
-            try {
-              await webcontainer.fs.readFile(filePath);
-              existingFiles.push(filePath);
-            } catch {
-              // File doesn't exist, skip it
-            }
-          }
-
-          if (existingFiles.length === 0) {
-            // No files exist, modify command to use -f flag to avoid error
-            return {
-              shouldModify: true,
-              modifiedCommand: `rm -f ${filePaths.join(' ')}`,
-              warning: 'Added -f flag to rm command as target files do not exist',
-            };
-          } else if (existingFiles.length < filePaths.length) {
-            // Some files don't exist, modify to only remove existing ones with -f for safety
-            return {
-              shouldModify: true,
-              modifiedCommand: `rm -f ${filePaths.join(' ')}`,
-              warning: 'Added -f flag to rm command as some target files do not exist',
-            };
-          }
-        } catch (error) {
-          logger.debug('Could not validate rm command files:', error);
-        }
-      }
-    }
-
-    // Handle cd commands to non-existent directories
-    if (trimmedCommand.startsWith('cd ')) {
-      const cdMatch = trimmedCommand.match(/^cd\s+(.+)$/);
-
-      if (cdMatch) {
-        const targetDir = cdMatch[1].trim();
-
-        try {
-          const webcontainer = await this.#webcontainer;
-          await webcontainer.fs.readdir(targetDir);
-        } catch {
-          return {
-            shouldModify: true,
-            modifiedCommand: `mkdir -p ${targetDir} && cd ${targetDir}`,
-            warning: 'Directory does not exist, created it first',
-          };
-        }
-      }
-    }
-
-    // Handle cp/mv commands with missing source files
-    if (trimmedCommand.match(/^(cp|mv)\s+/)) {
-      const parts = trimmedCommand.split(/\s+/);
-
-      if (parts.length >= 3) {
-        const sourceFile = parts[1];
-
-        try {
-          const webcontainer = await this.#webcontainer;
-          await webcontainer.fs.readFile(sourceFile);
-        } catch {
-          return {
-            shouldModify: false,
-            warning: `Source file '${sourceFile}' does not exist`,
-          };
-        }
-      }
-    }
-
     return { shouldModify: false };
   }
 

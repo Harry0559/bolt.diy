@@ -1012,7 +1012,13 @@ export const Preview = memo(({ setSelectedElement }: PreviewProps) => {
             </>
           ) : (
             <div className="flex w-full h-full justify-center items-center bg-bolt-elements-background-depth-1 text-bolt-elements-textPrimary">
-              No preview available
+              <div className="flex flex-col items-center gap-4 text-center p-8">
+                <div className="i-ph:device-mobile-camera text-6xl text-bolt-elements-textTertiary opacity-40" />
+                <div className="text-lg font-medium text-bolt-elements-textSecondary">HarmonyOS 预览区</div>
+                <div className="text-sm text-bolt-elements-textTertiary max-w-xs">
+                  接入 DevEco 模拟器后可在此预览生成的鸿蒙应用
+                </div>
+              </div>
             </div>
           )}
 
