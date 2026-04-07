@@ -4,7 +4,7 @@
 > **基线项目**：bolt.diy (开源 AI 驱动全栈开发工具)  
 > **目标**：基于 bolt.diy 快速改造，构建面向鸿蒙应用生成的 AI Agent 交互平台  
 > **文档性质**：活文档，随项目推进持续更新  
-> **最后更新**：2026-04-03
+> **最后更新**：2026-04-07
 
 ---
 
@@ -13,6 +13,16 @@
 - [1. 项目概述](#1-项目概述)
 - [2. 架构设计](#2-架构设计)
 - [3. 前后端对接方案](#3-前后端对接方案)
+  - [3.1 通信协议设计](#31-通信协议设计)
+  - [3.2 第一段：浏览器 → Remix 适配层](#32-第一段浏览器--remix-适配层)
+  - [3.3 第二段：Remix 适配层 → 后端 Agent API](#33-第二段remix-适配层--后端-agent-api)
+  - [3.4 Remix 适配层翻译逻辑](#34-remix-适配层翻译逻辑)
+  - [3.5 浏览器端处理管线与视觉效果](#35-浏览器端处理管线与视觉效果)
+  - [3.6 系统提示词归属](#36-系统提示词归属)
+  - [3.7 联调 Checklist](#37-联调-checklist)
+  - [3.8 后端对接注意事项](#38-后端对接注意事项)
+  - [3.9 对接真实后端的修改清单](#39-对接真实后端的修改清单)
+  - [3.10 UI 组件与底层状态变化对应表](#310-ui-组件与底层状态变化对应表)
 - [4. 模块改造清单](#4-模块改造清单)
 - [5. 预览方案探讨](#5-预览方案探讨)
 - [6. 实施路线图](#6-实施路线图)
@@ -156,22 +166,119 @@ flowchart LR
 
 ### 3.1 通信协议设计
 
-整体通信链路：
+整体通信链路分为**两段**：
 
 ```
-浏览器 ──useChat POST──▶ Remix /api/chat ──转发──▶ 后端 Agent API
-                              ◀──SSE 事件流──        ◀──SSE 事件流──
+┌──────────┐     POST /api/chat     ┌──────────────────┐     POST /api/v1/generate     ┌──────────────┐
+│  浏览器   │  ─────────────────▶   │  Remix 适配层     │  ────────────────────────▶   │  后端 Agent   │
+│ (useChat) │  ◀─ AI SDK 数据流 ──  │  api.chat.ts      │  ◀──── SSE 事件流 ────────   │  Harness      │
+└──────────┘                        └──────────────────┘                                └──────────────┘
+    第一段：AI SDK 数据流协议                                第二段：自定义 SSE 协议
+    （浏览器自动处理，无需后端关心）                           （后端需要实现的接口）
 ```
 
-后端 Agent 返回标准 **SSE (Server-Sent Events)** 流，每个事件格式：
+- **第一段**（浏览器 ↔ Remix）：使用 Vercel AI SDK Data Stream 协议，由 `useChat` hook 自动处理，前端代码无需任何修改
+- **第二段**（Remix ↔ 后端）：使用自定义的 SSE 事件协议，后端按本文档规范输出
+- **Remix 适配层**：负责在两种协议之间做翻译
+
+### 3.2 第一段：浏览器 → Remix 适配层
+
+#### 3.2.1 请求体结构
+
+`useChat` hook 自动构造请求，开发者无需手动拼装。请求格式如下：
 
 ```
-data: {"type":"xxx","data":{...}}\n\n
+POST /api/chat
+Content-Type: application/json
 ```
 
-### 3.2 后端 API 接口规范
+```json
+{
+  "messages": [
+    { "role": "user", "content": "帮我做一个带计数器的鸿蒙App", "id": "1743609600000", "createdAt": "2026-04-02T12:00:00.000Z" },
+    { "role": "assistant", "content": "正在分析...<boltArtifact>...</boltArtifact>\n\n✅ 生成完成", "id": "msg_xxx" },
+    { "role": "user", "content": "把按钮颜色改成红色", "id": "1743609610000" }
+  ],
+  "files": {
+    "/home/project/entry/src/main/module.json5": { "type": "file", "content": "{...}", "isBinary": false },
+    "/home/project/entry/src/main/ets/pages/Index.ets": { "type": "file", "content": "@Entry...", "isBinary": false }
+  },
+  "chatMode": "build"
+}
+```
 
-#### 请求
+#### 3.2.2 各字段详解
+
+| 字段 | 类型 | 维护方 | 详细说明 |
+|------|------|--------|---------|
+| `messages` | `Array<{role, content, id, createdAt, parts?}>` | `useChat` 自动维护 | 完整的对话历史数组。每次用户发消息调用 `append()` 追加 user 消息；每次收到响应流后自动拼出 assistant 消息。**assistant 消息的 `content` 包含所有原始内容**，包括思考文字、`<boltArtifact>` XML 标签、完成文字等——即所有 `0:` text token 的拼接结果 |
+| `files` | `Record<string, FileEntry>` | `workbenchStore.files` | 当前内存文件系统的**实时完整快照**。key 为完整路径（含 `/home/project/` 前缀），value 包含 `type`（`"file"` 或 `"folder"`）、`content`（文件内容字符串）、`isBinary` 等字段。首轮对话时为 `{}`（空对象），后续轮次包含已生成的所有文件 |
+| `chatMode` | `"build" \| "discuss"` | 用户点击 Discuss 按钮切换 | 交互模式。`"build"`（默认）表示需要生成/修改代码；`"discuss"` 表示纯讨论，不需要生成文件。后端可据此决定是否执行代码生成流程 |
+
+**`messages` 数组的详细维护机制**：
+
+1. 用户输入文字并发送 → `append({ role: 'user', content: '用户文本' })` → 追加到 `messages` 末尾
+2. `useChat` 自动发起 POST 请求（携带完整 `messages` 数组 + `body` 扩展字段）
+3. 收到响应流后，`useChat` **自动**创建一条 `{ role: 'assistant', content: '' }` 消息
+4. 每收到一个 `0:"文本片段"` token → 将引号内字符串**追加**到该 assistant 消息的 `content`
+5. 所有 `0:` token 按顺序拼接 → 形成最终的 `content`（包含思考文字 + `<boltArtifact>` 标签 + 完成文字）
+6. 收到 `e:` + `d:` 终止信号 → `isLoading` 变为 `false`，流结束
+7. 对话持久化到 IndexedDB
+
+**重要**：`2:`（data annotation）、`3:`（error）、`8:`（message annotation）前缀的数据**不会**进入 `messages[].content`，它们走独立通道（分别进入 `useChat` 返回的 `data` 字段、`onError` 回调、`message.annotations`）。
+
+**`files` 字段的详细维护机制**：
+
+1. 初始为空 `{}`
+2. `MessageParser` 解析到 `<boltAction type="file" filePath="...">` → 触发 `onActionClose` 回调
+3. 回调调用 `workbenchStore.runAction()` → `_runAction()` → `filesStore.createFile(fullPath, content)`
+4. `filesStore.files`（nanostores Map）中插入新条目 `{ type: 'file', content: '...', isBinary: false }`
+5. `Chat.client.tsx` 通过 `useStore(workbenchStore.files)` 订阅变化，自动获取最新快照
+6. 下次请求时，`useChat` 自动将 `body.files`（即最新的 `workbenchStore.files`）随请求发出
+
+#### 3.2.3 首轮 vs 多轮请求体示例
+
+**首轮**（用户第一次发送消息）：
+
+```json
+{
+  "messages": [
+    { "role": "user", "content": "帮我做一个带计数器的鸿蒙App", "id": "1743609600000" }
+  ],
+  "files": {},
+  "chatMode": "build"
+}
+```
+
+- `messages` 只有一条 user 消息
+- `files` 为空，因为还未生成过任何文件
+
+**第二轮**（用户说"把按钮颜色改成红色"）：
+
+```json
+{
+  "messages": [
+    { "role": "user", "content": "帮我做一个带计数器的鸿蒙App", "id": "1743609600000" },
+    { "role": "assistant", "content": "正在分析...（很长的内容，含 <boltArtifact>...</boltArtifact> 标签）...\n\n✅ 生成完成", "id": "msg_xxx" },
+    { "role": "user", "content": "把按钮颜色改成红色", "id": "1743609610000" }
+  ],
+  "files": {
+    "/home/project/entry/src/main/module.json5": { "type": "file", "content": "{\n  \"module\": {...}\n}", "isBinary": false },
+    "/home/project/entry/src/main/ets/pages/Index.ets": { "type": "file", "content": "@Entry\n@Component\n...", "isBinary": false },
+    "/home/project/oh-package.json5": { "type": "file", "content": "...", "isBinary": false }
+  },
+  "chatMode": "build"
+}
+```
+
+- `messages` 包含完整对话历史（user-assistant-user 交替）
+- `files` 包含第一轮生成的所有文件（完整路径 + 完整内容）
+
+### 3.3 第二段：Remix 适配层 → 后端 Agent API
+
+#### 3.3.1 请求体构造逻辑
+
+适配层从第一段请求中提取信息，重新构造后端需要的格式。
 
 ```
 POST /api/v1/generate
@@ -180,94 +287,493 @@ Content-Type: application/json
 
 ```json
 {
-  "session_id": "会话唯一标识（前端生成）",
-  "prompt": "用户输入的自然语言需求描述",
+  "session_id": "abc123",
+  "prompt": "把按钮颜色改成红色",
+  "mode": "build",
   "context": {
-    "existing_files": {},
-    "history": []
+    "existing_files": {
+      "entry/src/main/module.json5": "{\n  \"module\": {...}\n}",
+      "entry/src/main/ets/pages/Index.ets": "@Entry\n@Component\n..."
+    },
+    "history": [
+      { "role": "user", "content": "帮我做一个带计数器的鸿蒙App" },
+      { "role": "assistant", "content": "（精简摘要）" }
+    ]
   }
 }
 ```
 
-#### 响应
+**各字段的构造方式**：
+
+| 后端字段 | 从何处提取 | 构造逻辑 |
+|---------|----------|---------|
+| `session_id` | 前端 URL 中的 chat ID（由 `chatId.get()` 获取） | 直接使用，格式为数字 ID 或 UUID |
+| `prompt` | `messages` 数组 | 取**最后一条 `role === 'user'`** 的 `content`，即当前轮用户的实际输入 |
+| `mode` | `chatMode` 字段 | 直接传递 `"build"` 或 `"discuss"` |
+| `context.existing_files` | `files` 对象 | 遍历所有文件条目，去掉 key 中的 `/home/project/` 路径前缀，value 只取 `content` 字符串 |
+| `context.history` | `messages` 数组 | 取除最后一条 user 消息外的所有历史消息。可选精简 assistant 消息（去掉 `<boltArtifact>` XML 部分，只保留思考文字摘要）。如果后端自行维护 session 上下文，此字段可传空数组 |
+
+**适配层伪代码**：
+
+```typescript
+const { messages, files, chatMode } = await request.json();
+
+const lastUserMsg = messages.filter(m => m.role === 'user').pop();
+const prompt = lastUserMsg?.content || '';
+
+const existingFiles: Record<string, string> = {};
+for (const [fullPath, entry] of Object.entries(files)) {
+  if (entry.type === 'file') {
+    const relativePath = fullPath.replace('/home/project/', '');
+    existingFiles[relativePath] = entry.content;
+  }
+}
+
+const history = messages.slice(0, -1).map(m => ({
+  role: m.role,
+  content: m.role === 'assistant'
+    ? m.content.replace(/<boltArtifact[\s\S]*?<\/boltArtifact>/g, '[代码工程]')
+    : m.content,
+}));
+
+const backendPayload = {
+  session_id: getChatIdFromUrl(request),
+  prompt,
+  mode: chatMode,
+  context: { existing_files: existingFiles, history },
+};
+```
+
+#### 3.3.2 后端 API 请求体字段说明（供后端开发参考）
+
+| 字段 | 类型 | 必须 | 说明 | 示例 |
+|------|------|------|------|------|
+| `session_id` | `string` | 是 | 会话唯一标识。用于关联多轮对话上下文。由前端 URL 生成，格式为 UUID 或自增数字。后端应用此 ID 查找/保存历史上下文 | `"a1b2c3d4"` |
+| `prompt` | `string` | 是 | 当前轮用户的自然语言输入（纯文本）。适配层已从对话历史中提取最后一条 user 消息，去除了所有内部标记 | `"帮我做一个带底部导航栏的鸿蒙App"` |
+| `mode` | `string` | 否 | 交互模式。`"build"` 要求生成/修改代码；`"discuss"` 只需文字回答不生成文件。默认 `"build"` | `"build"` |
+| `context.existing_files` | `Record<string, string>` | 否 | 当前已有的文件快照。key 为相对路径（如 `entry/src/main/ets/pages/Index.ets`），value 为文件内容字符串。多轮修改场景下，后端可据此做增量修改而非全量重新生成 | `{"pages/Index.ets": "@Entry\n..."}` |
+| `context.history` | `Array<{role, content}>` | 否 | 精简的对话历史摘要。适配层可只传最近 N 轮。如果后端自己维护了 session 历史，此字段可忽略 | `[{"role":"user","content":"做个计数器"}]` |
+
+#### 3.3.3 响应格式：SSE 事件流
 
 ```
 Content-Type: text/event-stream
 ```
 
-后端须返回以下 **5 种事件类型**：
+后端须返回以下 **5 种事件类型**，每个事件格式为标准 SSE：
 
-#### 事件 1：thinking（思考过程）
+```
+data: {"type":"xxx","data":{...}}\n\n
+```
+
+---
+
+#### 事件 1：`thinking`（思考过程）
 
 ```
 data: {"type":"thinking","data":{"content":"正在分析用户需求..."}}\n\n
 data: {"type":"thinking","data":{"content":"确定使用ArkUI声明式开发范式..."}}\n\n
 ```
 
-- 前端聊天区逐条追加，实现流式"思考过程"展示
-- `content` 是增量文本片段
+| 属性 | 类型 | 说明 |
+|------|------|------|
+| `content` | `string` | **增量**文本片段（不是累积全文），会被直接追加显示在聊天气泡中 |
 
-#### 事件 2：file（生成的文件）
+**何时发送**：Agent 在**思考/规划阶段**（在产出实际文件之前）。每产生一段思考文字就发一条。
+
+**发送频率**：每次发一小段（1-3 句话），不要攒很长一段再发，否则失去流式感。
+
+**可选性**：可选但强烈建议。如果不发，用户看到的效果是直接开始出文件，缺少"思考中"的过渡展示。
+
+**典型顺序**：在 `status(analyzing)` 之后、第一个 `file` 之前。
+
+**content 格式**：纯文本，支持 `\n` 换行。**不要包含 HTML/XML 标签**，前端会把内容当 Markdown 渲染。末尾建议加 `\n\n` 以产生段落分隔。
+
+---
+
+#### 事件 2：`file`（生成的文件）— 核心事件
 
 ```
 data: {"type":"file","data":{"path":"entry/src/main/ets/pages/Index.ets","content":"@Entry\n@Component\nstruct Index {\n  build() {\n    Column() {\n      Text('Hello HarmonyOS')\n        .fontSize(50)\n    }\n  }\n}\n"}}\n\n
 ```
 
-- 每个事件代表一个完整文件
-- `path`：从工程根目录开始的相对路径，使用 `/` 分隔符，不以 `/` 开头
-- `content`：文件完整内容，必须是合法 JSON 字符串（换行用 `\n`，引号用 `\"`）
+| 属性 | 类型 | 说明 |
+|------|------|------|
+| `path` | `string` | 文件相对路径，从工程根目录算起，使用 `/` 分隔符，**不以 `/` 开头** |
+| `content` | `string` | 文件**完整**内容。必须经过 `json.dumps()` 处理 |
 
-#### 事件 3：status（状态变化）
+**何时发送**：**每生成一个完整文件就发一条**。适配层会将第一个 file 事件翻译为打开 `<boltArtifact>` + 首个 `<boltAction>`，后续 file 事件翻译为追加 `<boltAction>`。
+
+**发送频率**：一个文件一条事件。典型鸿蒙工程约 5-20 个文件。
+
+**可选性**：`build` 模式下必须有，否则前端没有文件可展示。
+
+**content 必须是完整文件内容**：不支持增量/diff 片段。多轮修改场景也要发整个文件的完整最新内容。
+
+**路径格式要求**：
+
+```
+entry/src/main/module.json5              ✅ 正确
+entry/src/main/ets/pages/Index.ets       ✅ 正确
+/entry/src/main/ets/pages/Index.ets      ❌ 不要以 / 开头
+D:\project\entry\src\main\module.json5   ❌ 不要用绝对路径或反斜杠
+```
+
+**编码注意**：`content` 必须用 `json.dumps()` 编码，手动拼接字符串极易出错：
+
+```python
+import json
+content = '@Entry\n@Component\nstruct Index {\n  build() {\n    Text("Hello")\n  }\n}'
+event = json.dumps({"type": "file", "data": {"path": "pages/Index.ets", "content": content}})
+yield f"data: {event}\n\n"
+```
+
+---
+
+#### 事件 3：`status`（状态变化）
 
 ```
 data: {"type":"status","data":{"phase":"analyzing","message":"正在分析需求","progress":10}}\n\n
-data: {"type":"status","data":{"phase":"generating","message":"正在生成代码","progress":45}}\n\n
-data: {"type":"status","data":{"phase":"validating","message":"正在校验工程完整性","progress":80}}\n\n
-data: {"type":"status","data":{"phase":"complete","message":"鸿蒙工程生成完成","progress":100}}\n\n
 ```
 
-- `phase` 枚举：`analyzing` | `generating` | `validating` | `complete` | `failed`
-- `progress` 可选，0-100
+| 属性 | 类型 | 说明 |
+|------|------|------|
+| `phase` | `string` | 阶段枚举，见下方 |
+| `message` | `string` | 人类可读的状态文字 |
+| `progress` | `number?` | 可选，0-100，用于进度条 |
 
-#### 事件 4：log（构建/校验日志）
+**phase 枚举及推荐使用顺序**：
+
+| phase | 含义 | 何时发送 |
+|-------|------|---------|
+| `analyzing` | 分析需求 | 收到请求后立即发送（让用户知道后端已开始处理） |
+| `generating` | 生成代码 | 发完 thinking、准备开始输出文件之前 |
+| `validating` | 校验工程 | 所有文件发送完毕、开始校验时 |
+| `complete` | 成功完成 | **必须在最后发送**，适配层据此关闭 artifact + 发终止信号 |
+| `failed` | 生成失败 | 异常时替代 `complete` 发送 |
+
+**可选性**：建议至少发送 `analyzing`（开始）和 `complete`/`failed`（结束），中间阶段可选。
+
+**`complete` 是重要信号**：适配层收到 `phase: "complete"` 时会关闭 `</boltArtifact>` 标签并发送 AI SDK 结束信号（`e:` + `d:`），前端据此切换加载状态。
+
+---
+
+#### 事件 4：`log`（构建/校验日志，可选）
 
 ```
 data: {"type":"log","data":{"level":"info","message":"工程结构校验通过"}}\n\n
-data: {"type":"log","data":{"level":"error","message":"[ERROR] Missing module.json5"}}\n\n
 ```
 
-- `level` 枚举：`info` | `warn` | `error`
+| 属性 | 类型 | 说明 |
+|------|------|------|
+| `level` | `string` | `"info"` / `"warn"` / `"error"` |
+| `message` | `string` | 日志内容 |
 
-#### 事件 5：error（致命错误）
+**何时发送**：在 `validating` 阶段输出校验详情。完全可选，不发不影响核心流程。
+
+---
+
+#### 事件 5：`error`（致命错误）
 
 ```
 data: {"type":"error","data":{"message":"生成失败：模型调用超时","retryable":true}}\n\n
 ```
 
-### 3.3 Remix 适配层设计
+| 属性 | 类型 | 说明 |
+|------|------|------|
+| `message` | `string` | 错误信息（对用户可见） |
+| `retryable` | `boolean?` | 可选，是否可重试 |
 
-适配层位于 `app/routes/api.chat.ts`，核心职责是**格式翻译**：
+**何时发送**：出现不可恢复异常时，作为**最后一条事件**发送，然后关闭连接。
+
+**与 `status(failed)` 的区别**：`error` 表示意外异常（模型超时、服务崩溃）；`status(failed)` 表示业务层面的失败（如校验不通过但过程正常结束）。
+
+**重要**：出错时一定要发这个事件再关闭连接，不要直接断开——前端需要它来展示友好的错误提示。
+
+---
+
+#### 3.3.4 完整事件序列示例
+
+```
+data: {"type":"status","data":{"phase":"analyzing","message":"正在分析需求","progress":5}}\n\n
+data: {"type":"thinking","data":{"content":"正在分析您的需求：「做一个带计数器的鸿蒙App」...\n\n"}}\n\n
+data: {"type":"thinking","data":{"content":"确定技术方案：使用 ArkUI 声明式开发范式，ArkTS 语言\n\n"}}\n\n
+data: {"type":"status","data":{"phase":"generating","message":"正在生成代码","progress":30}}\n\n
+data: {"type":"file","data":{"path":"entry/src/main/module.json5","content":"{\n  \"module\": {...}\n}"}}\n\n
+data: {"type":"file","data":{"path":"entry/src/main/ets/pages/Index.ets","content":"@Entry\n@Component\n..."}}\n\n
+data: {"type":"file","data":{"path":"oh-package.json5","content":"{\n  ...}"}}\n\n
+data: {"type":"status","data":{"phase":"validating","message":"正在校验工程","progress":80}}\n\n
+data: {"type":"log","data":{"level":"info","message":"工程结构校验通过"}}\n\n
+data: {"type":"log","data":{"level":"info","message":"模块依赖检查通过"}}\n\n
+data: {"type":"status","data":{"phase":"complete","message":"生成完成","progress":100}}\n\n
+```
+
+### 3.4 Remix 适配层翻译逻辑
+
+适配层位于 `app/routes/api.chat.ts`，核心职责是**协议翻译**：读取后端 SSE 事件 → 翻译为 AI SDK Data Stream 格式 → 回写给浏览器。
+
+**当前状态**：翻译层尚未实现。当前 `api.chat.ts` 是一个 Mock，直接硬编码输出 AI SDK 格式的假数据，跳过了"接收后端事件 → 翻译"这一步。对接真实后端时需要**重写这一个文件**（约 100-150 行）。
+
+#### 3.4.1 翻译规则表
 
 | 后端 Agent 事件 | 翻译为 AI SDK 格式 | 前端处理方 |
 |----------------|-------------------|----------|
-| `thinking` | `0:"文本内容"\n`（text token） | `useChat` → 聊天区流式显示 |
-| `file`（首个） | `0:"<boltArtifact title=\"鸿蒙工程\" type=\"bundled\">"\n` + `0:"<boltAction type=\"file\" filePath=\"...\">内容</boltAction>"\n` | `MessageParser` → 打开工作台 → 文件树 |
-| `file`（后续） | `0:"<boltAction type=\"file\" filePath=\"...\">内容</boltAction>"\n` | `MessageParser` → 追加文件 |
-| `status`（complete） | 关闭 `</boltArtifact>` + 完成文本 | `MessageParser` → artifact 关闭 |
-| `status`（其他） | `2:[{"type":"progress",...}]\n`（data annotation） | 前端进度组件 |
-| `log` | `2:[{"type":"log",...}]\n`（data annotation） | 终端日志组件 |
-| `error` | `3:"错误信息"\n`（error） | `useChat.onError` |
+| `thinking` | `0:${JSON.stringify(content)}\n` | `useChat` 自动追加到 assistant 消息 `content` → 聊天区流式显示 |
+| `file`（首个） | `0:${JSON.stringify('<boltArtifact title="鸿蒙工程" type="bundled">')}\n` + `0:${JSON.stringify('<boltAction type="file" filePath="...">内容</boltAction>')}\n` | `MessageParser` → 打开工作台 → 文件树 |
+| `file`（后续） | `0:${JSON.stringify('<boltAction type="file" filePath="...">内容</boltAction>')}\n` | `MessageParser` → 追加文件 |
+| `status(complete)` | `0:${JSON.stringify('</boltArtifact>')}\n` + `0:${JSON.stringify('✅ 生成完成')}\n` + `e:{...}\n` + `d:{...}\n` | `MessageParser` 关闭 artifact；`useChat` 结束流 |
+| `status`（其他） | `2:${JSON.stringify([{type:"progress",...}])}\n` | `ProgressCompilation` 进度组件 |
+| `log` | `2:${JSON.stringify([{type:"log",...}])}\n` | 终端日志组件 |
+| `error` | `3:${JSON.stringify(errorMessage)}\n` | `useChat.onError` → 错误提示 |
 
-**AI SDK Data Stream 格式说明**：
+#### 3.4.2 AI SDK Data Stream 协议完整说明
+
+这是 Vercel AI SDK v4 定义的逐行文本流协议。每行格式为 `前缀:内容\n`，前缀（冒号前的字符）决定数据类型：
+
+| 前缀 | 名称 | 内容格式 | 用途 | 前端谁消费 |
+|------|------|---------|------|-----------|
+| `0:` | **Text Part** | `JSON.stringify(字符串)` | 文本 token，逐段追加到助手消息 `content` | `useChat` 自动追加到 `messages[last].content` |
+| `2:` | **Data Annotation** | `JSON.stringify(数组)` | 结构化数据，不显示在聊天气泡 | `useChat.data` 字段，可被自定义组件读取 |
+| `3:` | **Error** | `JSON.stringify(字符串)` | 错误信息 | `useChat.onError` 回调 |
+| `8:` | **Message Annotation** | `JSON.stringify(数组)` | 附加到特定消息上的元数据 | `message.annotations` |
+| `e:` | **Finish Step** | JSON 对象 | 标志一个生成步骤完成 | `useChat` 内部状态机 |
+| `d:` | **Finish Message** | JSON 对象 | 标志整条消息完成，流即将关闭 | `useChat` 把 `isLoading` 设为 `false` |
+
+**具体示例解读**：
 
 ```
-0:"文本内容"\n     → text token（聊天区显示）
-2:[{json}]\n      → data annotation（结构化数据）
-3:"错误信息"\n     → error
-8:[{json}]\n      → message annotation
+0:"正在分析您的需求...\n\n"\n
+```
+- 前缀 `0:` → Text Part
+- 冒号后 `"正在分析您的需求...\n\n"` → 是 `JSON.stringify()` 后的字符串
+- 前端效果：`useChat` 将 `正在分析您的需求...\n\n` 追加到当前 assistant 消息的 `content`
+
+```
+e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n
+d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":0}}\n
+```
+- `e:` → Finish Step，`useChat` 内部标记步骤完成
+- `d:` → Finish Message，`useChat` 将 `isLoading` 设为 `false`，触发 `onFinish`
+- **如果缺少 `e:` 和 `d:` 事件，前端的加载指示器会永远转圈！**
+
+#### 3.4.3 翻译层实现伪代码
+
+```typescript
+export async function action({ request }: ActionFunctionArgs) {
+  const { messages, files, chatMode } = await request.json();
+
+  // 1. 构造后端请求体
+  const prompt = messages.filter(m => m.role === 'user').pop()?.content || '';
+  const existingFiles = {};
+  for (const [path, entry] of Object.entries(files)) {
+    if (entry.type === 'file') {
+      existingFiles[path.replace('/home/project/', '')] = entry.content;
+    }
+  }
+
+  // 2. 向后端发起请求
+  const backendResponse = await fetch(process.env.AGENT_API_URL + '/api/v1/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      session_id: getChatId(request),
+      prompt,
+      mode: chatMode,
+      context: { existing_files: existingFiles, history: buildHistory(messages) },
+    }),
+  });
+
+  // 3. 逐事件读取后端 SSE → 翻译 → 输出
+  const encoder = new TextEncoder();
+  let isFirstFile = true;
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      const reader = backendResponse.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        // 按 SSE 分隔符解析
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() || '';
+
+        for (const part of parts) {
+          if (!part.startsWith('data: ')) continue;
+          const event = JSON.parse(part.slice(6));
+
+          switch (event.type) {
+            case 'thinking':
+              controller.enqueue(encoder.encode(`0:${JSON.stringify(event.data.content)}\n`));
+              break;
+            case 'file':
+              if (isFirstFile) {
+                controller.enqueue(encoder.encode(
+                  `0:${JSON.stringify('<boltArtifact title="鸿蒙工程" type="bundled">')}\n`
+                ));
+                isFirstFile = false;
+              }
+              const tag = `<boltAction type="file" filePath="${event.data.path}">${event.data.content}</boltAction>`;
+              controller.enqueue(encoder.encode(`0:${JSON.stringify(tag)}\n`));
+              break;
+            case 'status':
+              if (event.data.phase === 'complete' || event.data.phase === 'failed') {
+                if (!isFirstFile) {
+                  controller.enqueue(encoder.encode(`0:${JSON.stringify('</boltArtifact>')}\n`));
+                }
+                const msg = event.data.phase === 'complete'
+                  ? '\n\n✅ 鸿蒙工程生成完成'
+                  : '\n\n❌ 生成失败: ' + event.data.message;
+                controller.enqueue(encoder.encode(`0:${JSON.stringify(msg)}\n`));
+                controller.enqueue(encoder.encode(
+                  `e:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":0},"isContinued":false}\n`
+                ));
+                controller.enqueue(encoder.encode(
+                  `d:{"finishReason":"stop","usage":{"promptTokens":0,"completionTokens":0}}\n`
+                ));
+              } else {
+                controller.enqueue(encoder.encode(
+                  `2:${JSON.stringify([{ type: 'progress', ...event.data }])}\n`
+                ));
+              }
+              break;
+            case 'log':
+              controller.enqueue(encoder.encode(
+                `2:${JSON.stringify([{ type: 'log', ...event.data }])}\n`
+              ));
+              break;
+            case 'error':
+              controller.enqueue(encoder.encode(`3:${JSON.stringify(event.data.message)}\n`));
+              break;
+          }
+        }
+      }
+      controller.close();
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Connection': 'keep-alive',
+      'Cache-Control': 'no-cache',
+    },
+  });
+}
 ```
 
-### 3.4 系统提示词归属
+### 3.5 浏览器端处理管线与视觉效果
+
+#### 3.5.1 数据处理管线
+
+```
+AI SDK 数据流（来自适配层）
+    │
+    ▼
+useChat hook
+    ├── 0: text token → 追加到 messages[last].content
+    ├── 2: data annotation → 存入 useChat.data
+    ├── 3: error → 触发 onError
+    ├── 8: message annotation → 存入 message.annotations
+    └── e: + d: → isLoading = false, 触发 onFinish
+    │
+    ▼
+messages 数组更新 → React re-render
+    │
+    ▼
+processSampledMessages（50ms 采样频率）
+    │
+    ▼
+messageParser.parse(messageId, content)
+    ├── 普通文字 → 直接输出为 HTML
+    ├── 检测到 <boltArtifact> → onArtifactOpen → workbenchStore.addArtifact()
+    │                                           → workbenchStore.showWorkbench = true（打开右侧面板）
+    │                           标签被替换为 <div class="__boltArtifact__" data-artifact-id="...">
+    ├── 检测到 <boltAction type="file"> → onActionOpen → workbenchStore.addAction()
+    │                                   → onActionStream → workbenchStore.runAction(data, true)（流式更新编辑器）
+    │                                   → onActionClose → workbenchStore.runAction(data, false)
+    │                                     → filesStore.createFile()（写入内存文件系统）
+    │                                     → editorStore.documents.setKey()（注册编辑器文档）
+    └── 检测到 </boltArtifact> → onArtifactClose → artifact.closed = true
+    │
+    ▼
+parsedMessages（XML 标签已替换为 HTML 占位符）
+    │
+    ▼
+Markdown 渲染器
+    ├── 普通文本 → Markdown 渲染
+    └── 检测到 div.className === '__boltArtifact__'
+        → 渲染为 <Artifact> React 组件（即聊天区中的 "Project Created" 卡片）
+```
+
+#### 3.5.2 各阶段视觉效果详解
+
+**阶段 1：思考文字（thinking → `0:` text token）**
+
+用户发送消息后，聊天区出现助手消息气泡，文字逐句流式出现（如打字机效果）：
+
+```
+┌──────────────────────────────────────────────┐
+│  🤖 Assistant                                │
+│                                              │
+│  正在分析您的需求：「做一个带计数器的鸿蒙App」...   │
+│  确定技术方案：使用 ArkUI 声明式开发范式...       │
+│  规划工程结构：Entry Ability → 主页面 → 组件...   │
+│  ▊ （光标闪烁，文字仍在流式输出）                │
+└──────────────────────────────────────────────┘
+```
+
+这些文字被当作普通 Markdown 渲染，没有特殊样式。
+
+**阶段 2：Artifact 卡片出现（第一个 file → `<boltArtifact>` 标签被解析）**
+
+当 `<boltArtifact>` 被 MessageParser 检测到，聊天区文字下方出现一个 **圆角卡片组件**，同时右侧工作台面板自动滑出：
+
+```
+┌──────────────────────────────────────────────┐
+│  🤖 Assistant                                │
+│                                              │
+│  正在分析...（前面的思考文字）                    │
+│                                              │
+│  ┌────────────────────────────────────────┐  │
+│  │  Creating Project...                   │◀── 点击可 toggle 右侧工作台面板
+│  │  ────────────────────────────────────  │  │
+│  │  🔄 Creating initial files             │◀── 旋转的 spinner + 状态文字
+│  │    ✅ Create entry/src/main/module.json5│◀── 每个文件一行，路径可点击
+│  │    🔄 Create pages/Index.ets           │◀── 正在流式写入的文件
+│  └────────────────────────────────────────┘  │
+└──────────────────────────────────────────────┘
+```
+
+**阶段 3：文件逐个出现（后续 file 事件）**
+
+每个 `<boltAction type="file">` 被解析时：
+- Artifact 卡片内新增一行 "Create {文件路径}"
+- 右侧文件树出现对应文件
+- 右侧编辑器自动选中该文件，内容逐渐出现（流式追加）
+
+**阶段 4：生成完成（`</boltArtifact>` + `e:` + `d:`）**
+
+- Artifact 卡片标题变为 **"Project Created"**（绿色对勾）
+- 状态行变为 **"✅ Initial files created"**（spinner 消失）
+- 卡片下方出现完成文字："✅ 鸿蒙工程生成完成，共 N 个文件"
+- 输入框恢复可用（`isLoading = false`）
+
+**Data Annotation 的渲染（`2:` 前缀）**：
+
+`2:` data annotation 不在聊天气泡中显示，而是在输入框上方的 `ProgressCompilation` 组件中渲染：
+- `type: "progress"` → 显示进度信息
+- `type: "log"` → 显示为日志条目
+
+**Error 的渲染（`3:` 前缀）**：
+
+触发 `useChat.onError` → 在聊天区底部弹出红色错误提示卡片。
+
+### 3.6 系统提示词归属
 
 **已决策**：系统提示词完全由后端 Agent Harness 管理。
 
@@ -288,7 +794,7 @@ data: {"type":"error","data":{"message":"生成失败：模型调用超时","ret
 - 本项目的 `<boltArtifact>` 格式由适配层在服务端拼接，不需要 LLM 知道这个格式
 - 移除后简化了整个消息链路
 
-### 3.5 联调 Checklist
+### 3.7 联调 Checklist
 
 以下供前后端联调时逐项验证：
 
@@ -318,7 +824,7 @@ data: {"type":"error","data":{"message":"生成失败：模型调用超时","ret
   □ Diff 视图正常工作（多轮修改场景）
 ```
 
-### 3.6 后端对接注意事项
+### 3.8 后端对接注意事项
 
 1. **流式传输必须是真正的"流"**：每个事件生成后立即 flush，不要等全部生成完再返回。Python 后端使用 `StreamingResponse`（FastAPI）或 generator + flush。
 
@@ -377,6 +883,59 @@ async def generate(request: dict):
     
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 ```
+
+### 3.9 对接真实后端的修改清单
+
+| 序号 | 修改点 | 文件 | 工作量 |
+|------|--------|------|--------|
+| 1 | 重写适配层（核心） | `app/routes/api.chat.ts` | ~100-150 行 |
+| 2 | 添加后端 URL 环境变量 | `.env` + `api.chat.ts` 中读取 | ~3 行 |
+| 3 | （可选）细化 `context` 字段提取 | `api.chat.ts` 中从 `files` 和 `messages` 构造 | ~20 行 |
+
+前端其他组件**零改动**。这是选择"保留 `<boltArtifact>` + 适配层翻译"架构的核心收益——对接复杂度全部收敛在一个文件里。
+
+### 3.10 UI 组件与底层状态变化对应表
+
+下表列出前端界面上所有可交互组件，及其对应的底层状态变化。供调试和理解整体系统行为时参考。
+
+#### 聊天区操作
+
+| UI 组件 | 用户操作 | 触发的底层变化 |
+|---------|----------|-------------|
+| **文字输入框** | 输入文字 | `useChat.input` 更新；debounce 写入 Cookie 缓存 |
+| **发送按钮 / Enter** | 发送消息 | `append()` → `messages` 增加 user 消息 → POST `/api/chat` → 流式填充 assistant 消息 |
+| **发送按钮（流式中）** | 停止生成 | `useChat.stop()` → 中断 HTTP 连接；`chatStore.aborted = true`；`workbenchStore.abortAllActions()` |
+| **Discuss 按钮**（💬图标） | 切换 chatMode | `chatMode` 在 `'build'` / `'discuss'` 间切换 → 影响请求体 `body.chatMode` 和输入框 placeholder |
+| **上传文件按钮**（📎回形针） | 选择图片 | `uploadedFiles` + `imageDataList` 更新 → 发送时作为 `experimental_attachments` 附加到消息 |
+| **语音输入按钮**（🎤麦克风） | 开始/停止录音 | `SpeechRecognition` API → 识别结果写入 `input` |
+| **Enhance Prompt 按钮**（✨星星） | 增强提示词 | 当前已 stub 为 no-op |
+| **Color Scheme 按钮**（🎨调色板） | 设计方案对话框 | `designScheme` state 更新 |
+| **"Project Created" 卡片** | 点击卡片主体 | `workbenchStore.showWorkbench` toggle → 打开/关闭右侧工作台 |
+| **文件路径链接**（卡片内） | 点击 `Create xxx` | `workbenchStore.setSelectedFile(path)` + `currentView = 'code'` → 编辑器跳到该文件 |
+| **Rewind 按钮**（↩️） | 回退到该消息 | URL 参数 `rewindTo=messageId` → 页面重载回退 |
+| **Fork 按钮**（🔀分叉） | 分叉对话 | `forkChat()` → IndexedDB 创建分支 → 导航新 URL |
+
+#### 工作台操作
+
+| UI 组件 | 用户操作 | 触发的底层变化 |
+|---------|----------|-------------|
+| **Code / Diff / Preview 滑块** | 切换视图 | `workbenchStore.currentView` → `'code'` / `'diff'` / `'preview'` |
+| **× 关闭按钮** | 关闭工作台 | `workbenchStore.showWorkbench = false` |
+| **侧栏切换按钮**（≡） | 显示/隐藏聊天区 | `chatStore.showChat` toggle |
+| **文件树中的文件项** | 点击文件 | `workbenchStore.setSelectedFile(path)` → CodeMirror 加载该文件 |
+| **Sync 按钮** | 同步到本地磁盘 | `window.showDirectoryPicker()` → `workbenchStore.syncFiles()` → File System Access API 写盘 |
+| **Toggle Terminal** | 显示/隐藏终端 | `workbenchStore.toggleTerminal()` |
+| **Export Chat** | 导出对话 | `useChatHistory.exportChat()` → IndexedDB 读取 → 下载 JSON |
+
+#### 侧栏 & 全局操作
+
+| UI 组件 | 用户操作 | 触发的底层变化 |
+|---------|----------|-------------|
+| **汉堡菜单按钮** | 展开侧栏 | `Menu` 组件 open state → 显示历史对话列表 |
+| **历史对话项** | 点击 | 导航 `/chat/{urlId}` → IndexedDB 加载历史 → `messages` 恢复 |
+| **New Chat** | 新建对话 | 导航 `/` → 清空消息、重置 UI |
+| **Theme Switch** | 切换明/暗模式 | Cookie/localStorage 写入 → CSS 主题变量切换 |
+| **Settings 按钮**（⚙️齿轮） | 打开设置 | `ControlPanel` 显示 → features / data / notifications / event-logs 标签页 |
 
 ---
 
